@@ -28,7 +28,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-VERSION = "1.5"
+VERSION = "1.6"
 IS_WIN = os.name == "nt"
 
 # When packaged (PyInstaller / AppImage), our bundled libraries must not leak into the system
@@ -398,25 +398,34 @@ def write_progress(jid, name, phase, percent, done=False):
         pass
 
 
-PROGRESS_PS1 = r"""
-param([string]$File,[string]$Title)
-Add-Type -AssemblyName System.Windows.Forms,System.Drawing
-$f = New-Object Windows.Forms.Form
-$f.Text = "LANDeploy"; $f.Size = '440,150'; $f.StartPosition='CenterScreen'; $f.TopMost=$true
-$f.FormBorderStyle='FixedDialog'; $f.MaximizeBox=$false; $f.MinimizeBox=$false
-$l = New-Object Windows.Forms.Label; $l.Location='15,15'; $l.Size='400,40'; $l.Text=$Title; $f.Controls.Add($l)
-$b = New-Object Windows.Forms.ProgressBar; $b.Location='15,65'; $b.Size='400,24'; $b.Minimum=0; $b.Maximum=100; $f.Controls.Add($b)
-$t = New-Object Windows.Forms.Timer; $t.Interval=800
-$t.Add_Tick({
-  if(-not (Test-Path $File)){ $f.Close(); return }
-  try { $j = Get-Content $File -Raw | ConvertFrom-Json } catch { return }
-  $p = [int]$j.percent
-  if($p -lt 0){ $b.Style='Marquee' } else { $b.Style='Blocks'; $b.Value=[Math]::Min(100,[Math]::Max(0,$p)) }
-  $l.Text = "$($j.name)`r`n$($j.phase)" + ($(if($p -ge 0){" $p%"}else{""}))
-  if($j.done){ $t.Stop(); Start-Sleep -Milliseconds 600; $f.Close() }
-})
-$t.Start(); [void]$f.ShowDialog()
-"""
+PROGRESS_PS1 = r'''
+param([string]$File)
+$ErrorActionPreference = "SilentlyContinue"
+$Host.UI.RawUI.WindowTitle = "LANDeploy - software install"
+try { $Host.UI.RawUI.BackgroundColor = "Black"; Clear-Host } catch {}
+Write-Host "  LANDeploy is installing software on this computer." -ForegroundColor Cyan
+Write-Host "  Please leave this window open until it finishes." -ForegroundColor DarkGray
+Write-Host ""
+$last = ""
+while ($true) {
+  if (-not (Test-Path $File)) { break }
+  $j = $null
+  try { $j = Get-Content $File -Raw | ConvertFrom-Json } catch {}
+  if ($j) {
+    $p = [int]$j.percent
+    if ($p -ge 0) { Write-Progress -Activity $j.name -Status $j.phase -PercentComplete $p }
+    else { Write-Progress -Activity $j.name -Status "$($j.phase)..." }
+    $line = "  $($j.phase)" + $(if ($p -ge 0) { " - $p%" } else { "..." })
+    if ($line -ne $last) { Write-Host $line; $last = $line }
+    if ($j.done) {
+      Write-Progress -Activity $j.name -Completed
+      Write-Host ""; Write-Host "  Finished." -ForegroundColor Green
+      Start-Sleep 3; break
+    }
+  }
+  Start-Sleep -Milliseconds 700
+}
+'''
 
 
 def show_progress_window(jid):
@@ -430,21 +439,20 @@ def show_progress_window(jid):
         ps1 = PROGRESS_DIR / "progress.ps1"
         ps1.write_text(PROGRESS_PS1, encoding="utf-8")
         jfile = PROGRESS_DIR / f"{jid}.json"
-        launch_in_user_session(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
-                                "-File", str(ps1), "-File", str(jfile), "-Title", "Installing software..."], jid)
+        launch_in_user_session(ps1, jfile, jid)
     except Exception as e:
         print("progress window:", e)
 
 
-def launch_in_user_session(cmd, jid):
-    """Start a program as the logged-in user without waiting (for the progress UI)."""
+def launch_in_user_session(ps1, jfile, jid):
+    """Open a VISIBLE PowerShell console on the logged-in user's desktop (via a one-shot task)."""
     user = logged_on_user()
     if not user:
         return
     task = f"LANDeployUI-{jid}"
-    line = subprocess.list2cmdline(cmd)
-    ps = (f"$a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -WindowStyle Hidden "
-          f"-Command \"{line.replace(chr(34), chr(39))}\"'; "
+    # cmd /c start "" ... forces a new, visible console window in the user's session
+    inner = f'start "LANDeploy" powershell -NoProfile -ExecutionPolicy Bypass -File "{ps1}" -File "{jfile}"'
+    ps = ("$a = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c " + inner.replace("'", "''") + "'; "
           f"$p = New-ScheduledTaskPrincipal -UserId '{user}' -LogonType Interactive -RunLevel Limited; "
           f"Register-ScheduledTask -TaskName '{task}' -Action $a -Principal $p -Force | Out-Null; "
           f"Start-ScheduledTask -TaskName '{task}'")
@@ -499,12 +507,12 @@ def run_job(cli, job):
     report("running", "Installing..." + (" (as the logged-in user)" if as_user else ""))
     work = job_dir(jid)
     image = None
+    show_progress_window(jid)
     try:
         if job.get("command"):
             cmd, cwd, limit = job["command"], work, 3600
         else:
             path = work / job["file"]
-            show_progress_window(jid)
             last = [0.0]
 
             def on_dl(done, total):
