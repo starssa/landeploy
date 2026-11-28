@@ -224,7 +224,20 @@ def package_mac(app, ver, target):
     run(["ditto", app, stage / "LANDeploy.app"])
     os.symlink("/Applications", stage / "Applications")
     dmg = DIST / f"LANDeploy-{ver}-{target}.dmg"
-    run(["hdiutil", "create", "-volname", "LANDeploy", "-srcfolder", stage, "-ov", "-format", "UDZO", dmg])
+    # hdiutil intermittently fails with "Resource busy" on CI runners (a stale
+    # /Volumes/LANDeploy mount or Spotlight indexing). Detach any leftover and retry.
+    cmd = ["hdiutil", "create", "-volname", "LANDeploy", "-srcfolder", str(stage),
+           "-ov", "-format", "UDZO", str(dmg)]
+    for attempt in range(1, 6):
+        subprocess.run(["hdiutil", "detach", "-force", "/Volumes/LANDeploy"],
+                       capture_output=True)          # ignore if nothing is mounted
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode == 0:
+            break
+        if attempt == 5:
+            raise RuntimeError("hdiutil create failed after 5 attempts: " + (r.stderr or "").strip()[-300:])
+        print(f"  hdiutil busy (attempt {attempt}/5), retrying in 5s…", flush=True)
+        time.sleep(5)
     return [port, dmg]
 
 
