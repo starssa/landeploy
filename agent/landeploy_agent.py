@@ -28,7 +28,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-VERSION = "1.6"
+VERSION = "1.7"
 IS_WIN = os.name == "nt"
 
 # When packaged (PyInstaller / AppImage), our bundled libraries must not leak into the system
@@ -428,6 +428,82 @@ while ($true) {
 '''
 
 
+def _progress_log(msg):
+    try:
+        PROGRESS_DIR.mkdir(parents=True, exist_ok=True)
+        with open(PROGRESS_DIR / "launch.log", "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+    except Exception:
+        pass
+
+
+def _win_spawn_in_session(cmdline):
+    """Start a VISIBLE process on the active user's desktop from a SYSTEM service (CreateProcessAsUser)."""
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    wts = ctypes.WinDLL("wtsapi32", use_last_error=True)
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    ue = ctypes.WinDLL("userenv", use_last_error=True)
+    wts.WTSGetActiveConsoleSessionId.restype = wintypes.DWORD
+    wts.WTSQueryUserToken.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+
+    class STARTUPINFO(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("lpReserved", wintypes.LPWSTR), ("lpDesktop", wintypes.LPWSTR),
+                    ("lpTitle", wintypes.LPWSTR), ("dwX", wintypes.DWORD), ("dwY", wintypes.DWORD),
+                    ("dwXSize", wintypes.DWORD), ("dwYSize", wintypes.DWORD), ("dwXCountChars", wintypes.DWORD),
+                    ("dwYCountChars", wintypes.DWORD), ("dwFillAttribute", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+                    ("wShowWindow", wintypes.WORD), ("cbReserved2", wintypes.WORD), ("lpReserved2", ctypes.c_void_p),
+                    ("hStdInput", wintypes.HANDLE), ("hStdOutput", wintypes.HANDLE), ("hStdError", wintypes.HANDLE)]
+
+    class PROCESS_INFORMATION(ctypes.Structure):
+        _fields_ = [("hProcess", wintypes.HANDLE), ("hThread", wintypes.HANDLE),
+                    ("dwProcessId", wintypes.DWORD), ("dwThreadId", wintypes.DWORD)]
+
+    adv.CreateProcessAsUserW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.LPWSTR, ctypes.c_void_p,
+        ctypes.c_void_p, wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p, wintypes.LPWSTR,
+        ctypes.POINTER(STARTUPINFO), ctypes.POINTER(PROCESS_INFORMATION)]
+
+    sid = wts.WTSGetActiveConsoleSessionId()
+    if sid == 0xFFFFFFFF:
+        _progress_log("no active console session")
+        return False
+    hTok = wintypes.HANDLE()
+    if not wts.WTSQueryUserToken(sid, ctypes.byref(hTok)):
+        _progress_log(f"WTSQueryUserToken failed err={ctypes.get_last_error()} (agent not SYSTEM?)")
+        return False
+    hDup = wintypes.HANDLE()
+    env = ctypes.c_void_p()
+    try:
+        if not adv.DuplicateTokenEx(hTok, 0x02000000, None, 2, 1, ctypes.byref(hDup)):  # MAXIMUM_ALLOWED, Primary
+            _progress_log(f"DuplicateTokenEx failed err={ctypes.get_last_error()}")
+            return False
+        ue.CreateEnvironmentBlock(ctypes.byref(env), hDup, False)
+        si = STARTUPINFO()
+        si.cb = ctypes.sizeof(si)
+        si.lpDesktop = "winsta0\\default"
+        si.dwFlags = 1          # STARTF_USESHOWWINDOW
+        si.wShowWindow = 1      # SW_SHOWNORMAL
+        pi = PROCESS_INFORMATION()
+        buf = ctypes.create_unicode_buffer(cmdline)
+        ok = adv.CreateProcessAsUserW(hDup, None, buf, None, None, False,
+                                      0x00000010 | 0x00000400,   # NEW_CONSOLE | UNICODE_ENVIRONMENT
+                                      env, None, ctypes.byref(si), ctypes.byref(pi))
+        if not ok:
+            _progress_log(f"CreateProcessAsUser failed err={ctypes.get_last_error()}")
+            return False
+        k32.CloseHandle(pi.hProcess)
+        k32.CloseHandle(pi.hThread)
+        _progress_log(f"progress window launched in session {sid}")
+        return True
+    finally:
+        if env:
+            ue.DestroyEnvironmentBlock(env)
+        if hDup:
+            k32.CloseHandle(hDup)
+        k32.CloseHandle(hTok)
+
+
 def show_progress_window(jid):
     """Best-effort: show a small progress window on the logged-in user's desktop (Windows)."""
     if not IS_WIN:
@@ -439,7 +515,9 @@ def show_progress_window(jid):
         ps1 = PROGRESS_DIR / "progress.ps1"
         ps1.write_text(PROGRESS_PS1, encoding="utf-8")
         jfile = PROGRESS_DIR / f"{jid}.json"
-        launch_in_user_session(ps1, jfile, jid)
+        cmdline = f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{ps1}" -File "{jfile}"'
+        if not _win_spawn_in_session(cmdline):
+            launch_in_user_session(ps1, jfile, jid)      # fallback: one-shot interactive task
     except Exception as e:
         print("progress window:", e)
 
