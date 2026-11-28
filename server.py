@@ -27,7 +27,7 @@ import unattend
 import tools
 import pxe
 
-VERSION = "1.8.2"
+VERSION = "1.8.3"
 # RES: bundled read-only files (web/, agent/). HOME: where data/ and bootfiles/ live.
 # When packaged with PyInstaller, RES is the unpack folder and HOME is the folder of the executable.
 FROZEN = getattr(sys, "frozen", False)
@@ -854,9 +854,11 @@ def make_handler(app):
             m = re.fullmatch(r"/api/jobs/(\w+)/cancel", p)
             if m and m.group(1) in st.d["jobs"]:
                 j = st.d["jobs"][m.group(1)]
-                if j["status"] in ("pending", "asking"):
+                if j["status"] in ("pending", "asking", "running"):
                     j.update(status="cancelled", updated=now())
+                    j.pop("percent", None); j.pop("phase", None)
                     st.save()
+                    st.event(f"Stopped {j['package']} on {st.d['agents'].get(j['agent_id'],{}).get('hostname','?')}")
                 return self.send(body={"ok": True})
             if p == "/api/events/clear":
                 st.d["events"] = []
@@ -869,6 +871,9 @@ def make_handler(app):
         def agent_get(self, p, q):
             if not self.authed_agent(q):
                 return
+            if p == "/api/agent/jobstate":
+                j = st.d["jobs"].get(q.get("id", ""))
+                return self.send(body={"cancelled": bool(j) and j["status"] == "cancelled"})
             if p == "/api/agent/jobs":
                 aid = q.get("id", "")
                 ag = st.d["agents"].get(aid)

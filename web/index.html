@@ -213,7 +213,7 @@ function sw(){
   <h2>Deployments</h2>
   ${J.length?`<table><tr><th>When</th><th>Package</th><th>Computer</th><th>Status</th><th></th></tr>${J.map(j=>`<tr><td class="muted">${ago(j.created)}</td><td>${esc(j.package)}</td><td>${esc(S.agents[j.agent_id]?.hostname||'?')}</td>
     <td><span class="pill ${cls[j.status]||''}">${j.status}</span>${j.status==='running'?jobBar(j):''}${j.message?`<details><summary class="muted">details</summary><pre>${esc(j.message)}</pre></details>`:''}</td>
-    <td>${['pending','asking'].includes(j.status)?`<button class="btn s d" data-act="canceljob" data-id="${j.id}">Cancel</button>`:''}</td></tr>`).join('')}</table>`:'<div class="card empty">No deployments yet.</div>'}`;
+    <td>${['pending','asking'].includes(j.status)?`<button class="btn s d" data-act="canceljob" data-id="${j.id}">Cancel</button>`:j.status==='running'?`<button class="btn s d" data-act="stopjob" data-id="${j.id}">Stop</button>`:''}</td></tr>`).join('')}</table>`:'<div class="card empty">No deployments yet.</div>'}`;
 }
 
 function ipxe(){
@@ -602,6 +602,7 @@ function bind(){
       case 'newpkg': return pkgDialog(d.id);
       case 'delpkg': if(confirm('Delete package?')){ await api(`/api/packages/${d.id}/delete`,{}); load(); } return;
       case 'canceljob': await api(`/api/jobs/${d.id}/cancel`,{}); return load();
+      case 'stopjob': if(confirm('Stop this deployment? The download or install on that PC is aborted.')){ await api(`/api/jobs/${d.id}/cancel`,{}); toast('Stopping…'); load(); } return;
       case 'clearlog': await api('/api/events/clear',{}); return load();
       case 'smb': { const t = await (await fetch('/api/smbconf')).text(); return dlg(`<h3>SMB share for Windows installs</h3><p class="muted">WinPE maps this share and runs setup.exe from it.</p><pre>${esc(t)}</pre><div class="foot"><button class="btn p" onclick="closeDlg()">OK</button></div>`); }
       case 'agenthelp': return go('agent');

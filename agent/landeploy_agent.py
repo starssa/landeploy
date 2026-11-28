@@ -17,16 +17,18 @@ import json
 import os
 import platform
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 import uuid
 from pathlib import Path
 
-VERSION = "1.4"
+VERSION = "1.5"
 IS_WIN = os.name == "nt"
 
 # When packaged (PyInstaller / AppImage), our bundled libraries must not leak into the system
@@ -305,25 +307,55 @@ def job_dir(jid):
     return d
 
 
-def run_system(cmd, cwd, timeout):
+def _kill_tree(p):
+    if IS_WIN:
+        subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True)
+    else:
+        try:
+            os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+        except Exception:
+            p.terminate()
+
+
+def run_system(cmd, cwd, timeout, cancelled=None):
     if isinstance(cmd, str):
         cmd = fix_command(cmd)
-    r = subprocess.run(cmd, shell=isinstance(cmd, str), capture_output=True, text=True, timeout=timeout,
-                       cwd=cwd, env=host_env())
-    return r.returncode, (r.stdout or "") + (r.stderr or "")
+    kw = {} if IS_WIN else {"start_new_session": True}
+    p = subprocess.Popen(cmd, shell=isinstance(cmd, str), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         text=True, cwd=cwd, env=host_env(), **kw)
+    deadline = time.time() + timeout
+    while p.poll() is None:
+        if cancelled is not None and cancelled.is_set():
+            _kill_tree(p)
+            return None, "(stopped)"
+        if time.time() > deadline:
+            _kill_tree(p)
+            return 1, "(timed out)"
+        time.sleep(2)
+    out = p.stdout.read() if p.stdout else ""
+    return p.returncode, out or ""
 
 
-def run_user(cmd, cwd, timeout, jid):
+def run_user(cmd, cwd, timeout, jid, cancelled=None):
     """Run inside the logged-in user's account, so per-user apps (Antigravity, VS Code user setup,
     Cursor, Discord...) land in THEIR profile instead of the SYSTEM profile."""
     line = cmd if isinstance(cmd, str) else subprocess.list2cmdline(cmd)
     cwd = Path(cwd)
     if not IS_WIN:
         user, env = _linux_session()
-        r = subprocess.run(["runuser", "-u", user, "--", "env"] + [f"{k}={v}" for k, v in env.items()] +
-                           ["sh", "-c", line], capture_output=True, text=True, timeout=timeout, cwd=cwd,
-                           env=host_env())
-        return r.returncode, (r.stdout or "") + (r.stderr or "")
+        full = ["runuser", "-u", user, "--", "env"] + [f"{k}={v}" for k, v in env.items()] + ["sh", "-c", line]
+        p = subprocess.Popen(full, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=cwd,
+                             env=host_env(), start_new_session=True)
+        deadline = time.time() + timeout
+        while p.poll() is None:
+            if cancelled is not None and cancelled.is_set():
+                _kill_tree(p)
+                return None, "(stopped)"
+            if time.time() > deadline:
+                _kill_tree(p)
+                return 1, "(timed out)"
+            time.sleep(2)
+        return p.returncode, (p.stdout.read() if p.stdout else "")
     user = logged_on_user()
     log, rc, bat = cwd / "out.log", cwd / "rc.txt", cwd / "run.cmd"
     rc.unlink(missing_ok=True)
@@ -340,6 +372,9 @@ def run_user(cmd, cwd, timeout, jid):
     try:
         deadline = time.time() + timeout
         while not rc.exists():
+            if cancelled is not None and cancelled.is_set():
+                subprocess.run(["schtasks", "/end", "/tn", task], capture_output=True)
+                return None, "(stopped)"
             if time.time() > deadline:
                 raise TimeoutError("installer did not finish in time")
             time.sleep(3)
@@ -416,9 +451,26 @@ def launch_in_user_session(cmd, jid):
     subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True)
 
 
+class Cancelled(Exception):
+    pass
+
+
 def run_job(cli, job):
     jid = job["job_id"]
     as_user = job.get("run_as") == "user"
+    cancelled = threading.Event()
+    stop_poll = threading.Event()
+
+    def poll_cancel():
+        while not stop_poll.is_set():
+            try:
+                if cli.call(f"/api/agent/jobstate?id={jid}").get("cancelled"):
+                    cancelled.set()
+                    return
+            except Exception:
+                pass
+            stop_poll.wait(4)
+    threading.Thread(target=poll_cancel, daemon=True).start()
 
     def report(status, msg="", percent=None, phase=None):
         write_progress(jid, job.get("name", ""), phase, percent, done=status in ("success", "failed", "denied", "cancelled"))
@@ -457,6 +509,8 @@ def run_job(cli, job):
 
             def on_dl(done, total):
                 import time as _t
+                if cancelled.is_set():
+                    raise Cancelled()
                 pct = int(done * 100 / total) if total else 0
                 if _t.time() - last[0] > 1.5 or pct >= 100:
                     last[0] = _t.time()
@@ -480,12 +534,19 @@ def run_job(cli, job):
                     path.chmod(0o755)
                 cmd, cwd, limit = install_cmd(path, job.get("args", "")), work, 3600
         report("running", "Installing...", phase="Installing")
-        code, out = run_user(cmd, cwd, limit, jid) if as_user else run_system(cmd, cwd, limit)
-        ok = code in (0, 3010, 1641)                               # 3010/1641 = success, reboot required
-        report("success" if ok else "failed", f"exit code {code}\n{out[-1500:]}")
+        code, out = (run_user(cmd, cwd, limit, jid, cancelled) if as_user
+                     else run_system(cmd, cwd, limit, cancelled))
+        if code is None or cancelled.is_set():
+            report("cancelled", "Stopped by the administrator.")
+        else:
+            ok = code in (0, 3010, 1641)                           # 3010/1641 = success, reboot required
+            report("success" if ok else "failed", f"exit code {code}\n{out[-1500:]}")
+    except Cancelled:
+        report("cancelled", "Stopped by the administrator.")
     except Exception as e:
         report("failed", repr(e))
     finally:
+        stop_poll.set()
         if image:
             unmount_image(image, work)
         if IS_WIN:
