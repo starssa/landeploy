@@ -27,7 +27,7 @@ import unattend
 import tools
 import pxe
 
-VERSION = "1.8.6"
+VERSION = "1.9.0"
 # RES: bundled read-only files (web/, agent/). HOME: where data/ and bootfiles/ live.
 # When packaged with PyInstaller, RES is the unpack folder and HOME is the folder of the executable.
 FROZEN = getattr(sys, "frozen", False)
@@ -860,6 +860,37 @@ def make_handler(app):
                     st.save()
                     st.event(f"Stopped {j['package']} on {st.d['agents'].get(j['agent_id'],{}).get('hostname','?')}")
                 return self.send(body={"ok": True})
+            m = re.fullmatch(r"/api/jobs/(\w+)/delete", p)
+            if m and m.group(1) in st.d["jobs"]:          # dismiss one finished job
+                j = st.d["jobs"][m.group(1)]
+                if j["status"] in ("pending", "asking", "running"):
+                    return self.send(400, {"error": "job is still active"})
+                del st.d["jobs"][m.group(1)]
+                st.save()
+                return self.send(body={"ok": True})
+            if p == "/api/jobs/clear":                    # dismiss every finished job
+                st.d["jobs"] = {k: v for k, v in st.d["jobs"].items()
+                                if v["status"] in ("pending", "asking", "running")}
+                st.save()
+                return self.send(body={"ok": True})
+            m = re.fullmatch(r"/api/jobs/(\w+)/retry", p)
+            if m and m.group(1) in st.d["jobs"]:          # re-queue a finished job (resumes its download/install)
+                old = st.d["jobs"][m.group(1)]
+                if old["status"] in ("pending", "asking", "running"):
+                    return self.send(400, {"error": "job is still active"})
+                pk = st.d["packages"].get(old["package_id"])
+                if not pk:
+                    return self.send(400, {"error": "package no longer exists"})
+                if old["agent_id"] not in st.d["agents"]:
+                    return self.send(400, {"error": "computer is no longer registered"})
+                jid = uuid.uuid4().hex[:10]
+                st.d["jobs"][jid] = {"id": jid, "agent_id": old["agent_id"], "package_id": old["package_id"],
+                                     "package": old["package"], "status": "pending", "message": "",
+                                     "created": now(), "updated": now()}
+                del st.d["jobs"][m.group(1)]
+                st.save()
+                st.event(f"Retrying {old['package']} on {st.d['agents'].get(old['agent_id'],{}).get('hostname','?')}")
+                return self.send(body={"ok": True, "job": jid})
             if p == "/api/events/clear":
                 st.d["events"] = []
                 st.d["jobs"] = {k: v for k, v in st.d["jobs"].items() if v["status"] in ("pending", "asking", "running")}

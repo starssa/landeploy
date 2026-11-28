@@ -28,7 +28,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-VERSION = "1.7"
+VERSION = "1.9.0"
 IS_WIN = os.name == "nt"
 
 # When packaged (PyInstaller / AppImage), our bundled libraries must not leak into the system
@@ -107,21 +107,36 @@ class Client:
         with urllib.request.urlopen(req, timeout=30) as r:
             return json.loads(r.read() or b"{}")
 
-    def download(self, url, dest, on_progress=None):
-        req = urllib.request.Request(url, headers={"X-Agent-Token": self.token})
+    def download(self, url, dest, on_progress=None, resume=False):
+        """Download url to dest. With resume=True, continue a partial file via an HTTP Range request."""
+        dest = Path(dest)
         h = hashlib.sha256()
-        with urllib.request.urlopen(req, timeout=60) as r, open(dest, "wb") as f:
-            total = int(r.headers.get("Content-Length") or 0)
-            done = 0
-            while True:
-                chunk = r.read(1 << 20)
-                if not chunk:
-                    break
-                f.write(chunk)
-                h.update(chunk)
-                done += len(chunk)
-                if on_progress:
-                    on_progress(done, total)
+        start, mode = 0, "wb"
+        if resume and dest.exists() and dest.stat().st_size > 0:
+            start = dest.stat().st_size
+            with open(dest, "rb") as f:                # re-hash what we already have
+                for blk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(blk)
+            mode = "ab"
+        headers = {"X-Agent-Token": self.token}
+        if start:
+            headers["Range"] = f"bytes={start}-"
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=60) as r:
+            if start and r.getcode() != 206:           # server didn't honour the range: start over
+                h, start, mode = hashlib.sha256(), 0, "wb"
+            total = int(r.headers.get("Content-Length") or 0) + start
+            done = start
+            with open(dest, mode) as f:
+                while True:
+                    chunk = r.read(1 << 20)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    h.update(chunk)
+                    done += len(chunk)
+                    if on_progress:
+                        on_progress(done, total)
         return h.hexdigest()
 
 
@@ -199,11 +214,11 @@ def fix_command(cmd):
 ZIP_DEFAULTS = ["setup.exe", "install.cmd", "install.bat", "install.ps1", "install.sh"]
 
 
-def unzip_package(path):
+def unzip_package(path, into=None):
     """Extract a folder-type package (e.g. Office: setup.exe + Office\\ + configuration.xml).
     Returns the folder that holds the installer (descends into a single top-level folder)."""
     import zipfile
-    dest = path.parent / "pkg"
+    dest = (Path(into) if into else path.parent) / "pkg"
     with zipfile.ZipFile(path) as z:
         for m in z.infolist():                                     # refuse ../ paths
             target = (dest / m.filename).resolve()
@@ -295,6 +310,35 @@ def logged_on_user():
                             "(Get-CimInstance Win32_ComputerSystem).UserName"], capture_output=True, text=True)
         return r.stdout.strip() or None
     return _linux_session()[0]
+
+
+def cache_dir():
+    d = (AGENT_DIR / "cache") if IS_WIN else (Path(tempfile.gettempdir()) / "landeploy-cache")
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def cache_file(job):
+    key = (job.get("sha256") or hashlib.sha256(job.get("url", "").encode()).hexdigest())[:16]
+    return cache_dir() / f"{key}{Path(job.get('file', 'pkg')).suffix}"
+
+
+def sweep_leftovers():
+    """Remove stale job folders and trim the launch log (startup housekeeping)."""
+    try:
+        import time as _t
+        jobs = AGENT_DIR / "jobs"
+        if jobs.is_dir():
+            shutil.rmtree(jobs, ignore_errors=True)
+        for f in cache_dir().glob("*"):                # drop half-downloads older than a week
+            if _t.time() - f.stat().st_mtime > 7 * 86400:
+                f.unlink(missing_ok=True)
+        log = PROGRESS_DIR / "launch.log"
+        if log.is_file() and log.stat().st_size > 200000:
+            lines = log.read_text(errors="replace").splitlines()[-500:]
+            log.write_text("\n".join(lines) + "\n")
+    except Exception:
+        pass
 
 
 def job_dir(jid):
@@ -590,7 +634,7 @@ def run_job(cli, job):
         if job.get("command"):
             cmd, cwd, limit = job["command"], work, 3600
         else:
-            path = work / job["file"]
+            path = cache_file(job)                     # persistent, so a retry resumes the partial
             last = [0.0]
 
             def on_dl(done, total):
@@ -603,8 +647,9 @@ def run_job(cli, job):
                     mb = f"{done >> 20} MB" + (f" / {total >> 20} MB" if total else "")
                     report("running", f"Downloading {job['file']} ({mb})", percent=pct, phase="Downloading")
 
-            digest = cli.download(job["url"], path, on_dl)
+            digest = cli.download(job["url"], path, on_dl, resume=True)
             if job.get("sha256") and digest != job["sha256"]:
+                path.unlink(missing_ok=True)           # corrupt: drop it so a retry starts clean
                 return report("failed", "Checksum mismatch - download corrupted or tampered with.")
             if path.suffix.lower() in IMAGE_EXT:                # disk image: mount it, run setup from it
                 report("running", "Mounting the image...", phase="Mounting")
@@ -613,7 +658,7 @@ def run_job(cli, job):
                 cmd, limit = zip_command(cwd, job.get("args", "")), 4 * 3600
             elif path.suffix.lower() == ".zip":                   # folder package: unzip, run command inside
                 report("running", "Extracting package...", phase="Extracting")
-                cwd = unzip_package(path)
+                cwd = unzip_package(path, work)
                 cmd, limit = zip_command(cwd, job.get("args", "")), 4 * 3600
             else:
                 if not IS_WIN:
@@ -626,6 +671,8 @@ def run_job(cli, job):
             report("cancelled", "Stopped by the administrator.")
         else:
             ok = code in (0, 3010, 1641)                           # 3010/1641 = success, reboot required
+            if ok and not job.get("command"):
+                cache_file(job).unlink(missing_ok=True)            # installed: remove the cached download
             report("success" if ok else "failed", f"exit code {code}\n{out[-1500:]}")
     except Cancelled:
         report("cancelled", "Stopped by the administrator.")
@@ -663,6 +710,7 @@ def main():
             print("No LANDeploy server found on the LAN, retrying in 30 s...")
             time.sleep(30)
     cli = Client(server, a.token)
+    sweep_leftovers()                                 # tidy any leftovers from a previous run
     print(f"LANDeploy agent {VERSION} -> {server}")
     while True:
         try:

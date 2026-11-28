@@ -210,10 +210,10 @@ function sw(){
     <td class="mono">${p.command?esc(p.command):p.file?esc(p.file)+' '+esc(p.args||'')+` <span class="muted">(${size(p.size)})</span>`:'<span class="pill bad">no file</span>'}</td>
     <td>${p.consent===false?'<span class="pill warn">silent</span>':'<span class="pill ok">asks user</span>'} ${p.run_as==='user'?'<span class="pill acc">per-user</span>':''}</td>
     <td><div class="row"><button class="btn s p" data-act="sww" data-pkg="${p.id}">Deploy…</button><button class="btn s" data-act="newpkg" data-id="${p.id}">Edit</button><button class="btn s d" data-act="delpkg" data-id="${p.id}">Delete</button></div></td></tr>`).join('')}</table>`:'<div class="card empty">No packages yet.</div>'}
-  <h2>Deployments</h2>
+  <div class="row"><h2>Deployments</h2><div class="sp"></div>${J.some(j=>['success','failed','denied','cancelled'].includes(j.status))?`<button class="btn s" data-act="clearjobs" title="Remove every finished, failed or cancelled deployment from the list">Clear finished</button>`:''}</div>
   ${J.length?`<table><tr><th>When</th><th>Package</th><th>Computer</th><th>Status</th><th></th></tr>${J.map(j=>`<tr><td class="muted">${ago(j.created)}</td><td>${esc(j.package)}</td><td>${esc(S.agents[j.agent_id]?.hostname||'?')}</td>
     <td><span class="pill ${cls[j.status]||''}">${j.status}</span>${j.status==='running'?jobBar(j):''}${j.message?`<details><summary class="muted">details</summary><pre>${esc(j.message)}</pre></details>`:''}</td>
-    <td>${['pending','asking'].includes(j.status)?`<button class="btn s d" data-act="canceljob" data-id="${j.id}">Cancel</button>`:j.status==='running'?`<button class="btn s d" data-act="stopjob" data-id="${j.id}">Stop</button>`:''}</td></tr>`).join('')}</table>`:'<div class="card empty">No deployments yet.</div>'}`;
+    <td>${['pending','asking'].includes(j.status)?`<button class="btn s d" data-act="canceljob" data-id="${j.id}">Cancel</button>`:j.status==='running'?`<button class="btn s d" data-act="stopjob" data-id="${j.id}">Stop</button>`:['failed','denied','cancelled'].includes(j.status)?`<div class="row"><button class="btn s p" data-act="retryjob" data-id="${j.id}" title="Deploy again — the download resumes where it stopped">↻ Retry</button><button class="btn s" data-act="deljob" data-id="${j.id}" title="Remove from the list">✕</button></div>`:j.status==='success'?`<button class="btn s" data-act="deljob" data-id="${j.id}" title="Remove from the list">✕</button>`:''}</td></tr>`).join('')}</table>`:'<div class="card empty">No deployments yet.</div>'}`;
 }
 
 function ipxe(){
@@ -603,6 +603,9 @@ function bind(){
       case 'delpkg': if(confirm('Delete package?')){ await api(`/api/packages/${d.id}/delete`,{}); load(); } return;
       case 'canceljob': await api(`/api/jobs/${d.id}/cancel`,{}); return load();
       case 'stopjob': if(confirm('Stop this deployment? The download or install on that PC is aborted.')){ await api(`/api/jobs/${d.id}/cancel`,{}); toast('Stopping…'); load(); } return;
+      case 'retryjob': { const r = await api(`/api/jobs/${d.id}/retry`,{}); toast(r.ok?'Deploying again…':'Could not retry'); return load(); }
+      case 'deljob': await api(`/api/jobs/${d.id}/delete`,{}); return load();
+      case 'clearjobs': if(confirm('Remove all finished, failed and cancelled deployments from the list?')){ await api('/api/jobs/clear',{}); load(); } return;
       case 'clearlog': await api('/api/events/clear',{}); return load();
       case 'smb': { const t = await (await fetch('/api/smbconf')).text(); return dlg(`<h3>SMB share for Windows installs</h3><p class="muted">WinPE maps this share and runs setup.exe from it.</p><pre>${esc(t)}</pre><div class="foot"><button class="btn p" onclick="closeDlg()">OK</button></div>`); }
       case 'agenthelp': return go('agent');
